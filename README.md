@@ -1,6 +1,6 @@
 # dokku clickhouse [![Build Status](https://img.shields.io/github/actions/workflow/status/dokku/dokku-clickhouse/ci.yml?branch=master&style=flat-square "Build Status")](https://github.com/dokku/dokku-clickhouse/actions/workflows/ci.yml?query=branch%3Amaster) [![IRC Network](https://img.shields.io/badge/irc-libera-blue.svg?style=flat-square "IRC Libera")](https://webchat.libera.chat/?channels=dokku)
 
-Official clickhouse plugin for dokku. Currently defaults to installing [clickhouse/clickhouse-server 26.10.4.207](https://hub.docker.com/r/clickhouse/clickhouse-server/).
+Official clickhouse plugin for dokku. Currently defaults to installing [clickhouse/clickhouse-server 26.11.6.4](https://hub.docker.com/r/clickhouse/clickhouse-server/).
 
 ## Sponsors
 
@@ -119,7 +119,7 @@ dokku clickhouse:create lollipop
 You can also specify the image and image version to use for the service. It *must* be compatible with the clickhouse/clickhouse-server image.
 
 ```shell
-dokku clickhouse:create lollipop --image "clickhouse/clickhouse-server" --image-version "26.10.4.207"
+dokku clickhouse:create lollipop --image "clickhouse/clickhouse-server" --image-version "26.11.6.4"
 ```
 
 An image other than clickhouse/clickhouse-server has no version to fall back on, because the version this plugin pins belongs to clickhouse/clickhouse-server, so name one alongside it.
