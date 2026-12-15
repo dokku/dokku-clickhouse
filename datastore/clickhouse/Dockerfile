@@ -1,1 +1,1 @@
-FROM clickhouse/clickhouse-server:26.11.6.4
+FROM clickhouse/clickhouse-server:26.11.16.15

@@ -202,16 +202,19 @@ x-dokku:
     # without a terminal, as over ssh without -t, the client reads all of stdin
     # before it runs anything, so no result is shown until stdin is closed.
     # None of its options changes that.
+    #
+    # the client reads the password from its environment, so that it never
+    # shows in the process list
     connect:
       exec:
         - clickhouse
         - client
         - "--user={{ .Username }}"
-        - "--password={{ .Password }}"
         # the server's own default database unless another is asked for, as
         # it has always been
         - "{{ if ne .Database .DefaultDatabase }}--database={{ .Database }}{{ end }}"
       env:
+        CLICKHOUSE_PASSWORD: "{{ .Password }}"
         LANG: C.UTF-8
         LC_ALL: C.UTF-8
 
