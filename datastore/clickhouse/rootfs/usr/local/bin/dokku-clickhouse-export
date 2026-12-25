@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # dokku-clickhouse-export writes a backup of the service's database to stdout.
 #
 # With DOKKU_CLICKHOUSE_ALL_DATABASES set to true, the backup holds every
@@ -17,6 +17,9 @@
 # The password arrives in the environment rather than on the command line, and
 # reaches the client through a config file, so it never shows up in the
 # container's process table.
+#
+# The image ships no shell of its own since 26.12, so this runs in the busybox
+# sh the built image adds, and keeps to what that shell has.
 set -eo pipefail
 
 CONFIG_FILE="${CONFIG_FILE:-/etc/clickhouse-server/config.xml}"
@@ -42,12 +45,12 @@ cleanup() {
 # by hand, gets a directory of our own through config.d, which the server picks
 # up on its next config reload.
 backup_dir() {
-  declare allowed data_dir
+  local allowed data_dir
 
   data_dir="$(clickhouse extract-from-config --config-file "$CONFIG_FILE" --key=path 2>/dev/null)"
   allowed="$(clickhouse extract-from-config --config-file "$CONFIG_FILE" --key=backups.allowed_path --try 2>/dev/null || true)"
 
-  if [[ -z "$allowed" ]]; then
+  if [ -z "$allowed" ]; then
     allowed="${data_dir%/}/dokku-backups/"
     cat >"$BACKUP_CONFIG" <<EOF
 <clickhouse>
@@ -60,9 +63,10 @@ EOF
     chown "$BACKUP_OWNER:" "$BACKUP_CONFIG"
   fi
 
-  if [[ "$allowed" != /* ]]; then
-    allowed="${data_dir%/}/$allowed"
-  fi
+  case "$allowed" in
+  /*) ;;
+  *) allowed="${data_dir%/}/$allowed" ;;
+  esac
 
   mkdir -p "$allowed"
   chown "$BACKUP_OWNER:" "$allowed"
@@ -76,10 +80,19 @@ write_client_config() {
   chmod 0600 "$CLIENT_CONFIG"
   cat >"$CLIENT_CONFIG" <<EOF
 <config>
-  <user><![CDATA[${DOKKU_CLICKHOUSE_USER//]]>/]]]]><![CDATA[>}]]></user>
-  <password><![CDATA[${DOKKU_CLICKHOUSE_PASSWORD//]]>/]]]]><![CDATA[>}]]></password>
+  <user><![CDATA[$(cdata "$DOKKU_CLICKHOUSE_USER")]]></user>
+  <password><![CDATA[$(cdata "$DOKKU_CLICKHOUSE_PASSWORD")]]></password>
 </config>
 EOF
+}
+
+# cdata prints a value for a CDATA section, splitting any ]]> in it across two
+# sections. The trailing dot keeps a trailing newline the command substitution
+# would otherwise drop, and is taken off again.
+cdata() {
+  local escaped
+  escaped="$(printf '%s.' "$1" | sed 's/]]>/]]]]><![CDATA[>/g')"
+  printf '%s' "${escaped%.}"
 }
 
 # query runs a statement against the service. The session sits in the system
@@ -93,23 +106,25 @@ query() {
 # config allowing it has not been loaded yet: either no path is allowed at all,
 # or the one written to config.d is not among those it knows
 reload_pending() {
-  declare output="$1"
-  [[ "$output" == *"backups.allowed_path"* ]] || [[ "$output" == *"not allowed for backups"* ]]
+  case "$1" in
+  *"backups.allowed_path"* | *"not allowed for backups"*) return 0 ;;
+  *) return 1 ;;
+  esac
 }
 
 # query_retrying runs a statement that reads or writes the backup directory. A
 # directory that was only just allowed through config.d is refused until the
 # server reloads its config, so that one refusal is waited out.
 query_retrying() {
-  declare statement="$1"
-  declare output waited=0
+  local statement="$1"
+  local output waited=0
 
   while true; do
     if output="$(query "$statement" 2>&1)"; then
       return 0
     fi
 
-    if ! reload_pending "$output" || [[ "$waited" -ge "$TIMEOUT_SECONDS" ]]; then
+    if ! reload_pending "$output" || [ "$waited" -ge "$TIMEOUT_SECONDS" ]; then
       echo "$output" >&2
       return 1
     fi
@@ -120,18 +135,18 @@ query_retrying() {
 }
 
 # quote_identifier quotes a name for a statement, whatever it holds
+# the backticks are the quotes clickhouse puts around a name, not a command
+# shellcheck disable=SC2016
 quote_identifier() {
-  declare name="$1"
-  name="${name//\\/\\\\}"
-  echo "\`${name//\`/\\\`}\`"
+  printf '`%s`\n' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/`/\\`/g')"
 }
 
 # backup_targets prints what the BACKUP statement backs up: the service's own
 # database under the fixed name, or every database under its own
 backup_targets() {
-  declare database listing targets=()
+  local database listing targets=""
 
-  if [[ "$ALL_DATABASES" != "true" ]]; then
+  if [ "$ALL_DATABASES" != "true" ]; then
     echo "DATABASE $(quote_identifier "$DOKKU_CLICKHOUSE_DATABASE") AS $(quote_identifier "$BACKUP_DATABASE")"
     return
   fi
@@ -143,22 +158,23 @@ backup_targets() {
     ORDER BY name FORMAT TSVRaw")" || return 1
 
   while IFS= read -r database; do
-    if [[ -n "$database" ]]; then
-      targets+=("DATABASE $(quote_identifier "$database")")
+    if [ -n "$database" ]; then
+      targets="${targets:+$targets,}DATABASE $(quote_identifier "$database")"
     fi
-  done <<<"$listing"
+  done <<EOF
+$listing
+EOF
 
-  if [[ "${#targets[@]}" -eq 0 ]]; then
+  if [ -z "$targets" ]; then
     echo "there are no databases to back up" >&2
     return 1
   fi
 
-  declare IFS=,
-  echo "${targets[*]}"
+  echo "$targets"
 }
 
 main() {
-  declare dir name targets
+  local dir name targets
 
   : "${DOKKU_CLICKHOUSE_USER:?DOKKU_CLICKHOUSE_USER is required}"
   : "${DOKKU_CLICKHOUSE_DATABASE:?DOKKU_CLICKHOUSE_DATABASE is required}"

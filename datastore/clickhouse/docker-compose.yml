@@ -53,58 +53,49 @@ x-dokku:
   # the users made in the service are granted each database, and the account
   # may only make them once the image is told to let it manage access, which
   # a container made before that was declared was not. Names are checked
-  # before they get here, so they are quoted rather than escaped, and a
-  # password is written to the client's stdin rather than passed as an
-  # argument.
+  # before they get here, so they are quoted rather than escaped.
+  #
+  # the client is called directly, as the image has no shell since 26.12, and
+  # runs every statement in turn, stopping at the first that fails. It reads
+  # the service's password from CLICKHOUSE_PASSWORD rather than its argv.
   databases:
     create:
       exec:
-        - sh
-        - -c
-        - |
-          set -e
-          database="$1"
-          query() {
-            clickhouse client --user "$DOKKU_CLICKHOUSE_USER" --database system --query "$1"
-          }
-          query "CREATE DATABASE \`$database\`"
-          for user in $2; do
-            [ "$user" = "$DOKKU_CLICKHOUSE_USER" ] && continue
-            query "GRANT ALL ON \`$database\`.* TO \`$user\`"
-          done
-        - dokku-clickhouse-create-database
-        - "{{ .Args.database }}"
-        - "{{ .Args.users }}"
+        - clickhouse
+        - client
+        - "--user={{ .ServiceName }}"
+        - --database=system
+        - --query
+        - >-
+          CREATE DATABASE `{{ .Args.database }}`;
+          {{- range fields .Args.users }}{{ if ne . $.ServiceName }}
+          GRANT ALL ON `{{ $.Args.database }}`.* TO `{{ . }}`;
+          {{- end }}{{ end }}
       env:
         CLICKHOUSE_PASSWORD: "{{ .Secret.password }}"
-        DOKKU_CLICKHOUSE_USER: "{{ .ServiceName }}"
     # a grant outlives the database it names, and would hand a database made
     # later under the same name to whoever had this one, so it goes with it
     destroy:
       exec:
-        - sh
-        - -c
-        - |
-          set -e
-          database="$1"
-          query() {
-            clickhouse client --user "$DOKKU_CLICKHOUSE_USER" --database system --query "$1"
-          }
-          for user in $2; do
-            [ "$user" = "$DOKKU_CLICKHOUSE_USER" ] && continue
-            query "REVOKE ALL ON \`$database\`.* FROM \`$user\`"
-          done
-          query "DROP DATABASE \`$database\` SYNC"
-        - dokku-clickhouse-destroy-database
-        - "{{ .Args.database }}"
-        - "{{ .Args.users }}"
+        - clickhouse
+        - client
+        - "--user={{ .ServiceName }}"
+        - --database=system
+        - --query
+        - >-
+          {{- range fields .Args.users }}{{ if ne . $.ServiceName }}
+          REVOKE ALL ON `{{ $.Args.database }}`.* FROM `{{ . }}`;
+          {{- end }}{{ end }}
+          DROP DATABASE `{{ .Args.database }}` SYNC
       env:
         CLICKHOUSE_PASSWORD: "{{ .Secret.password }}"
-        DOKKU_CLICKHOUSE_USER: "{{ .ServiceName }}"
   users:
     default: "{{ .ServiceName }}"
     secret: password
     reserved: [default]
+    # create and change keep a shell, which the built image adds: a password
+    # is written to the client's stdin rather than passed as an argument, and
+    # nothing else hands the client a value outside its argv
     create:
       exec:
         - sh
@@ -136,16 +127,14 @@ x-dokku:
         NEW_PASSWORD: "{{ .NewSecret }}"
     destroy:
       exec:
-        - sh
-        - -c
-        - |
-          set -e
-          clickhouse client --user "$DOKKU_CLICKHOUSE_USER" --database system --query "DROP USER \`$1\`"
-        - dokku-clickhouse-destroy-user
-        - "{{ .Args.user }}"
+        - clickhouse
+        - client
+        - "--user={{ .ServiceName }}"
+        - --database=system
+        - --query
+        - "DROP USER `{{ .Args.user }}`"
       env:
         CLICKHOUSE_PASSWORD: "{{ .Secret.password }}"
-        DOKKU_CLICKHOUSE_USER: "{{ .ServiceName }}"
     change:
       exec:
         - sh
@@ -180,23 +169,37 @@ x-dokku:
       # date with every version. Copied from where the image keeps it, which a
       # service moving its config volume does not change, since the hook runs
       # in a container of its own without the service's volumes.
+      #
+      # the image has no shell since 26.12, so clickhouse copies the files
+      # itself. Each is only written when it does not exist yet, so that an
+      # operator's edits are never overwritten: the files are theirs once they
+      # exist. Missing directories are made on the way. users.d gets an empty
+      # file clickhouse does not read, only so that it exists: the entrypoint
+      # of an image before 26.12 writes the account it is told to create into
+      # it, and fails if it is not there.
       volumes:
         - type: bind
           source: "{{ .HostRoot }}/config"
           target: /seed
+      entrypoint: ""
       exec:
-        - sh
-        - -c
-        # -n so that an operator's edits are never overwritten: the files are
-        # theirs once they exist
-        # users.d as well as config.d: the image's entrypoint writes the
-        # account it is told to create into users.d, and fails if it is not
-        # there
+        - clickhouse
+        - local
+        - --query
         - >-
-          mkdir -p /seed/config.d /seed/users.d &&
-          cp -n /etc/clickhouse-server/config.xml /seed/config.xml &&
-          cp -n /etc/clickhouse-server/users.xml /seed/users.xml &&
-          cp -n /etc/clickhouse-server/config.d/docker_related_config.xml /seed/config.d/docker_related_config.xml
+          SET engine_file_empty_if_not_exists = 1;
+          INSERT INTO FUNCTION file('/seed/config.xml', 'RawBLOB')
+          SELECT * FROM file('/etc/clickhouse-server/config.xml', 'RawBLOB')
+          WHERE (SELECT count() FROM file('/seed/config.xml', 'RawBLOB')) = 0;
+          INSERT INTO FUNCTION file('/seed/users.xml', 'RawBLOB')
+          SELECT * FROM file('/etc/clickhouse-server/users.xml', 'RawBLOB')
+          WHERE (SELECT count() FROM file('/seed/users.xml', 'RawBLOB')) = 0;
+          INSERT INTO FUNCTION file('/seed/config.d/docker_related_config.xml', 'RawBLOB')
+          SELECT * FROM file('/etc/clickhouse-server/config.d/docker_related_config.xml', 'RawBLOB')
+          WHERE (SELECT count() FROM file('/seed/config.d/docker_related_config.xml', 'RawBLOB')) = 0;
+          INSERT INTO FUNCTION file('/seed/users.d/.dokku-keep', 'RawBLOB')
+          SELECT ''
+          WHERE (SELECT count() FROM file('/seed/users.d/.dokku-keep', 'RawBLOB')) = 0;
 
   commands:
     # without a terminal, as over ssh without -t, the client reads all of stdin
@@ -294,6 +297,9 @@ x-dokku:
     # run in the service container rather than beside it, where the password
     # can go in CLICKHOUSE_PASSWORD: no entrypoint runs, and the client reads it
     # from there rather than from its argv
+    #
+    # it keeps a shell, which the built image adds, to carry the database's own
+    # SHOW CREATE over to the statement that makes it again
     reset:
       exec:
         - sh
