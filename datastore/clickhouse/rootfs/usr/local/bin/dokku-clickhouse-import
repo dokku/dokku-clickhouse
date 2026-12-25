@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # dokku-clickhouse-import replaces the service's database with the backup that
 # arrives on stdin.
 #
@@ -17,6 +17,12 @@
 # The password arrives in the environment rather than on the command line, and
 # reaches the client through a config file, so it never shows up in the
 # container's process table.
+#
+# The image ships no shell of its own since 26.12, so this runs in the busybox
+# sh the built image adds, and keeps to what that shell has: lists of names are
+# held one per line, which a name checked before it gets here cannot break. A
+# loop that runs the client reads its list on fd 3, so that the client cannot
+# take the rest of the list as its own stdin.
 set -eo pipefail
 
 CONFIG_FILE="${CONFIG_FILE:-/etc/clickhouse-server/config.xml}"
@@ -30,18 +36,21 @@ TIMEOUT_SECONDS="${CONFIG_RELOAD_TIMEOUT_SECONDS:-30}"
 CLIENT_CONFIG=""
 BACKUP_FILE=""
 BACKUP_NAME=""
-STAGING_DATABASES=()
+# the staging databases not yet swapped in, one per line
+STAGING_DATABASES=""
 
 cleanup() {
-  declare staging
+  local staging
 
   # a staging database left behind means the swap never happened, so the live
   # database is untouched and the half restored copy is only in the way
-  for staging in "${STAGING_DATABASES[@]}"; do
-    if [[ -n "$staging" ]]; then
+  while IFS= read -r staging <&3; do
+    if [ -n "$staging" ]; then
       query "DROP DATABASE IF EXISTS $(quote_identifier "$staging") SYNC" >/dev/null 2>&1 || true
     fi
-  done
+  done 3<<EOF
+$STAGING_DATABASES
+EOF
 
   rm -f "$CLIENT_CONFIG" "$BACKUP_FILE"
 }
@@ -53,12 +62,12 @@ cleanup() {
 # by hand, gets a directory of our own through config.d, which the server picks
 # up on its next config reload.
 backup_dir() {
-  declare allowed data_dir
+  local allowed data_dir
 
   data_dir="$(clickhouse extract-from-config --config-file "$CONFIG_FILE" --key=path 2>/dev/null)"
   allowed="$(clickhouse extract-from-config --config-file "$CONFIG_FILE" --key=backups.allowed_path --try 2>/dev/null || true)"
 
-  if [[ -z "$allowed" ]]; then
+  if [ -z "$allowed" ]; then
     allowed="${data_dir%/}/dokku-backups/"
     cat >"$BACKUP_CONFIG" <<EOF
 <clickhouse>
@@ -71,9 +80,10 @@ EOF
     chown "$BACKUP_OWNER:" "$BACKUP_CONFIG"
   fi
 
-  if [[ "$allowed" != /* ]]; then
-    allowed="${data_dir%/}/$allowed"
-  fi
+  case "$allowed" in
+  /*) ;;
+  *) allowed="${data_dir%/}/$allowed" ;;
+  esac
 
   mkdir -p "$allowed"
   chown "$BACKUP_OWNER:" "$allowed"
@@ -87,40 +97,53 @@ write_client_config() {
   chmod 0600 "$CLIENT_CONFIG"
   cat >"$CLIENT_CONFIG" <<EOF
 <config>
-  <user><![CDATA[${DOKKU_CLICKHOUSE_USER//]]>/]]]]><![CDATA[>}]]></user>
-  <password><![CDATA[${DOKKU_CLICKHOUSE_PASSWORD//]]>/]]]]><![CDATA[>}]]></password>
+  <user><![CDATA[$(cdata "$DOKKU_CLICKHOUSE_USER")]]></user>
+  <password><![CDATA[$(cdata "$DOKKU_CLICKHOUSE_PASSWORD")]]></password>
 </config>
 EOF
+}
+
+# cdata prints a value for a CDATA section, splitting any ]]> in it across two
+# sections. The trailing dot keeps a trailing newline the command substitution
+# would otherwise drop, and is taken off again.
+cdata() {
+  local escaped
+  escaped="$(printf '%s.' "$1" | sed 's/]]>/]]]]><![CDATA[>/g')"
+  printf '%s' "${escaped%.}"
 }
 
 # query runs a statement against the service. The session sits in the system
 # database, so that it is never inside the database being replaced. Anything
 # after the statement is passed to the client, such as a query parameter.
 query() {
-  clickhouse client --config-file "$CLIENT_CONFIG" --host localhost --database system --query "$1" "${@:2}"
+  local statement="$1"
+  shift
+  clickhouse client --config-file "$CLIENT_CONFIG" --host localhost --database system --query "$statement" "$@"
 }
 
 # reload_pending is true when the server refused a backup path because the
 # config allowing it has not been loaded yet: either no path is allowed at all,
 # or the one written to config.d is not among those it knows
 reload_pending() {
-  declare output="$1"
-  [[ "$output" == *"backups.allowed_path"* ]] || [[ "$output" == *"not allowed for backups"* ]]
+  case "$1" in
+  *"backups.allowed_path"* | *"not allowed for backups"*) return 0 ;;
+  *) return 1 ;;
+  esac
 }
 
 # query_retrying runs a statement that reads or writes the backup directory. A
 # directory that was only just allowed through config.d is refused until the
 # server reloads its config, so that one refusal is waited out.
 query_retrying() {
-  declare statement="$1"
-  declare output waited=0
+  local statement="$1"
+  local output waited=0
 
   while true; do
     if output="$(query "$statement" 2>&1)"; then
       return 0
     fi
 
-    if ! reload_pending "$output" || [[ "$waited" -ge "$TIMEOUT_SECONDS" ]]; then
+    if ! reload_pending "$output" || [ "$waited" -ge "$TIMEOUT_SECONDS" ]; then
       echo "$output" >&2
       return 1
     fi
@@ -131,10 +154,10 @@ query_retrying() {
 }
 
 # quote_identifier quotes a name for a statement, whatever it holds
+# the backticks are the quotes clickhouse puts around a name, not a command
+# shellcheck disable=SC2016
 quote_identifier() {
-  declare name="$1"
-  name="${name//\\/\\\\}"
-  echo "\`${name//\`/\\\`}\`"
+  printf '`%s`\n' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/`/\\`/g')"
 }
 
 # archive_databases prints the databases a backup of every database holds, one
@@ -142,63 +165,85 @@ quote_identifier() {
 # named for the database escaped the way the server escapes any file name, which
 # decodeURLComponent undoes, and which leaves nothing that needs quoting.
 archive_databases() {
-  declare escaped listing
+  local escaped listing names
 
   listing="$(unzip -l "$BACKUP_FILE")" || return 1
-  while IFS= read -r escaped; do
-    if [[ -n "$escaped" ]]; then
+  names="$(
+    awk '$4 ~ /^metadata\/[^\/]+\.sql$/ { name = $4; sub(/^metadata\//, "", name); sub(/\.sql$/, "", name); print name }' <<EOF
+$listing
+EOF
+  )" || return 1
+
+  while IFS= read -r escaped <&3; do
+    if [ -n "$escaped" ]; then
       query "SELECT decodeURLComponent('${escaped}') FORMAT TSVRaw" || return 1
     fi
-  done < <(awk '$4 ~ /^metadata\/[^\/]+\.sql$/ { name = $4; sub(/^metadata\//, "", name); sub(/\.sql$/, "", name); print name }' <<<"$listing")
+  done 3<<EOF
+$names
+EOF
 }
 
 # stage restores a database from the archive beside the live one. A staging
 # database from an import that died before its cleanup ran is dropped rather
 # than restored over, since RESTORE refuses a database that already has tables.
 stage() {
-  declare source="$1" database="$2"
-  declare staging="${database}_dokku_import"
+  local source="$1" database="$2"
+  local staging="${database}_dokku_import"
 
   query "DROP DATABASE IF EXISTS $(quote_identifier "$staging") SYNC" >/dev/null
-  STAGING_DATABASES+=("$staging")
+  STAGING_DATABASES="${STAGING_DATABASES:+$STAGING_DATABASES
+}$staging"
   query_retrying "RESTORE DATABASE $(quote_identifier "$source") AS $(quote_identifier "$staging") FROM File('${BACKUP_NAME}')" >/dev/null
+}
+
+# forget_staging takes a staging database that has been swapped in off the
+# list cleanup drops
+forget_staging() {
+  local staging="$1"
+  local entry remaining=""
+
+  while IFS= read -r entry; do
+    if [ -n "$entry" ] && [ "$entry" != "$staging" ]; then
+      remaining="${remaining:+$remaining
+}$entry"
+    fi
+  done <<EOF
+$STAGING_DATABASES
+EOF
+
+  STAGING_DATABASES="$remaining"
 }
 
 # swap puts a staged database in place of the live one. Renaming a database is
 # a metadata change, so the window in which the service has no database under
 # its name is short, and nothing is dropped until the restored copy is in place.
 swap() {
-  declare database="$1"
-  declare staging="${database}_dokku_import" previous="${database}_dokku_previous"
-  declare exists index
+  local database="$1"
+  local staging="${database}_dokku_import" previous="${database}_dokku_previous"
+  local exists
 
   query "DROP DATABASE IF EXISTS $(quote_identifier "$previous") SYNC" >/dev/null
   exists="$(query "SELECT count() FROM system.databases WHERE name = {database:String}" --param_database="$database")"
-  if [[ "$exists" != "0" ]]; then
+  if [ "$exists" != "0" ]; then
     query "RENAME DATABASE $(quote_identifier "$database") TO $(quote_identifier "$previous")" >/dev/null
   fi
 
   if ! query "RENAME DATABASE $(quote_identifier "$staging") TO $(quote_identifier "$database")" >/dev/null; then
     # the live database is put back under its name before the staging copy is
     # dropped, so a failed swap leaves the service as it was
-    if [[ "$exists" != "0" ]]; then
+    if [ "$exists" != "0" ]; then
       query "RENAME DATABASE $(quote_identifier "$previous") TO $(quote_identifier "$database")" >/dev/null
     fi
     return 1
   fi
 
-  for index in "${!STAGING_DATABASES[@]}"; do
-    if [[ "${STAGING_DATABASES[$index]}" == "$staging" ]]; then
-      unset "STAGING_DATABASES[$index]"
-    fi
-  done
+  forget_staging "$staging"
 
   query "DROP DATABASE IF EXISTS $(quote_identifier "$previous") SYNC" >/dev/null
 }
 
 main() {
-  declare database dir listing
-  declare databases=()
+  local database dir databases
 
   : "${DOKKU_CLICKHOUSE_USER:?DOKKU_CLICKHOUSE_USER is required}"
   : "${DOKKU_CLICKHOUSE_DATABASE:?DOKKU_CLICKHOUSE_DATABASE is required}"
@@ -213,33 +258,35 @@ main() {
   cat >"$BACKUP_FILE"
   chown "$BACKUP_OWNER:" "$BACKUP_FILE"
 
-  if [[ "$ALL_DATABASES" != "true" ]]; then
+  if [ "$ALL_DATABASES" != "true" ]; then
     stage "$BACKUP_DATABASE" "$DOKKU_CLICKHOUSE_DATABASE"
     swap "$DOKKU_CLICKHOUSE_DATABASE"
     return
   fi
 
-  listing="$(archive_databases)"
-  while IFS= read -r database; do
-    if [[ -n "$database" ]]; then
-      databases+=("$database")
-    fi
-  done <<<"$listing"
-
-  if [[ "${#databases[@]}" -eq 0 ]]; then
+  databases="$(archive_databases)"
+  if [ -z "$databases" ]; then
     echo "the archive holds no databases; only one written by export --all-databases can be imported with it" >&2
     return 1
   fi
 
   # every database is staged before any is swapped in, so an archive that
   # fails part way through restoring leaves them all as they were
-  for database in "${databases[@]}"; do
-    stage "$database" "$database"
-  done
+  while IFS= read -r database <&3; do
+    if [ -n "$database" ]; then
+      stage "$database" "$database"
+    fi
+  done 3<<EOF
+$databases
+EOF
 
-  for database in "${databases[@]}"; do
-    swap "$database"
-  done
+  while IFS= read -r database <&3; do
+    if [ -n "$database" ]; then
+      swap "$database"
+    fi
+  done 3<<EOF
+$databases
+EOF
 }
 
 main "$@"
