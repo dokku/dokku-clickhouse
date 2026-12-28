@@ -1,6 +1,6 @@
 # dokku clickhouse [![Build Status](https://img.shields.io/github/actions/workflow/status/dokku/dokku-clickhouse/ci.yml?branch=master&style=flat-square "Build Status")](https://github.com/dokku/dokku-clickhouse/actions/workflows/ci.yml?query=branch%3Amaster) [![IRC Network](https://img.shields.io/badge/irc-libera-blue.svg?style=flat-square "IRC Libera")](https://webchat.libera.chat/?channels=dokku)
 
-Official clickhouse plugin for dokku. Currently defaults to installing [clickhouse/clickhouse-server 26.12.2.9](https://hub.docker.com/r/clickhouse/clickhouse-server/).
+Official clickhouse plugin for dokku. Currently defaults to installing [clickhouse/clickhouse-server 26.12.4.14](https://hub.docker.com/r/clickhouse/clickhouse-server/).
 
 ## Sponsors
 
@@ -120,7 +120,7 @@ dokku clickhouse:create lollipop
 You can also specify the image and image version to use for the service. It *must* be compatible with the clickhouse/clickhouse-server image.
 
 ```shell
-dokku clickhouse:create lollipop --image "clickhouse/clickhouse-server" --image-version "26.12.2.9"
+dokku clickhouse:create lollipop --image "clickhouse/clickhouse-server" --image-version "26.12.4.14"
 ```
 
 An image other than clickhouse/clickhouse-server has no version to fall back on, because the version this plugin pins belongs to clickhouse/clickhouse-server, so name one alongside it.
@@ -1488,7 +1488,7 @@ dokku clickhouse:reset lollipop --database paintshop
 
 ### Databases and Users
 
-A service runs in a container of its own. Several apps can share one service, and the memory its container uses, by each being linked to a database or user of its own within it, made with the following commands. Every user made in a service can use every database in it.
+A service can hold databases and users beside its own, made with the following commands. Every user made in a service can use every database in it. See [sharing a single container](#sharing-a-single-container-between-several-apps) for how to use them to run more than one app on a service.
 
 ### create a database in the Clickhouse service
 
@@ -1982,6 +1982,35 @@ By default the last 100 lines are shown, but a different count can be specified:
 ```shell
 dokku clickhouse:backup-logs lollipop --tail=5
 ```
+
+### Sharing a single container between several apps
+
+Each service is a single container. Rather than running a container for every app, several apps can be linked to one service, each with a database and user of its own:
+
+```shell
+# playground, with a database and user of its own
+dokku clickhouse:create-database lollipop paintshop
+dokku clickhouse:create-user lollipop painter
+dokku clickhouse:link lollipop playground --database paintshop --user painter
+
+# workshop, with a database and user of its own
+dokku clickhouse:create-database lollipop gallery
+dokku clickhouse:create-user lollipop curator
+dokku clickhouse:link lollipop workshop --database gallery --user curator
+```
+
+Each app is then given a url of its own:
+
+```
+# playground
+CLICKHOUSE_URL=clickhouse://painter:SOME_PASSWORD@dokku-clickhouse-lollipop:9000/paintshop
+# workshop
+CLICKHOUSE_URL=clickhouse://curator:SOME_PASSWORD@dokku-clickhouse-lollipop:9000/gallery
+```
+
+This keeps apps out of each other's way, but does not secure them from each other, since every user can use every database in the service.
+
+The apps also share the container itself: its version, its memory, and every `clickhouse:stop`, `clickhouse:restart` and `clickhouse:upgrade`. Pass `--database` to `clickhouse:reset` to empty the database of one app. A backup only holds the database named for the service unless the `backup-all-databases` property is set to `true` with `dokku clickhouse:set`.
 
 ### Service properties
 
